@@ -437,28 +437,34 @@ _ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 def app_icon() -> QIcon:
     """Иконка приложения для окна, Dock/панели задач и переключателя.
 
-    macOS: приоритет у ParallelsSQLAdmin.icns — той же иконки, что лежит
-    в бандле и видна в Finder (QApplication.setWindowIcon() переопределяет
-    иконку в Dock, поэтому она должна совпадать с бандл-иконкой).
+    macOS: окну отдаём PNG, а не .icns. На macOS 26.7 (Darwin 26)
+    `QIcon(<icns>)` + `QApplication.setWindowIcon()` роняет процесс
+    SIGTRAP'ом: QImage::toCGImage() → CGImageCreate() передаёт в
+    CoreGraphics битый CGColorSpace (__CF_IS_OBJC, PAC-trap). PNG и SVG
+    этот путь проходят. Иконку Dock/Finder в бандле всё равно задаёт
+    CFBundleIconFile (ParallelsSQLAdmin.icns), так что внешний вид тот же.
     Windows: Qt не читает .icns, поэтому берём многоразмерный .ico.
     Linux: SVG/PNG (в сборку включены через datas).
     """
+    png_path = _ASSETS_DIR / "app_icon.png"
     icns_path = _ASSETS_DIR / "ParallelsSQLAdmin.icns"
-    if sys.platform == "darwin" and icns_path.exists():
-        icon = QIcon(str(icns_path))
-        if not icon.isNull():
-            return icon
+
+    if sys.platform == "darwin":
+        if png_path.exists():
+            return QIcon(str(png_path))
+        if icns_path.exists():
+            qicon = QIcon(str(icns_path))
+            if not qicon.isNull():
+                return qicon
 
     ico_path = _ASSETS_DIR / "ParallelsSQLAdmin.ico"
     if sys.platform == "win32" and ico_path.exists():
-        icon = QIcon(str(ico_path))
-        if not icon.isNull():
-            return icon
-
-    png_path = _ASSETS_DIR / "app_icon.png"
+        qicon = QIcon(str(ico_path))
+        if not qicon.isNull():
+            return qicon
 
     if png_path.exists():
         return QIcon(str(png_path))
 
-    # Фallback: монохромная встроенная иконка
+    # Fallback: монохромная встроенная иконка
     return icon("app_icon", size=64, color="#2563eb")

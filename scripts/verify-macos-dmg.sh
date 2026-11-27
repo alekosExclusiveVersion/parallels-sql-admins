@@ -72,12 +72,13 @@ fi
 # 5. Smoke: запуск бинаря напрямую на 8 сек (как CI smoke-test).
 # Не через `open` — LaunchServices держит образ занятым и detach потом виснет.
 SMOKE_PID=""
+SMOKE_LOG="$(mktemp -t psa-smoke.XXXXXX.log)"
 if [[ -d "$APP" ]]; then
     # Чистим возможные остатки прошлых прогонов (single-instance лок),
     # иначе новый экземпляр может сразу выйти и дать ложный FAIL.
     pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
     sleep 1
-    "$APP/Contents/MacOS/$APP_NAME" >/dev/null 2>&1 &
+    "$APP/Contents/MacOS/$APP_NAME" >"$SMOKE_LOG" 2>&1 &
     SMOKE_PID=$!
     sleep 8
     if kill -0 "$SMOKE_PID" 2>/dev/null; then
@@ -85,8 +86,28 @@ if [[ -d "$APP" ]]; then
     else
         bad "smoke: app exited early"
         SMOKE_PID=""
+        # Диагностика: без неё в CI видно только "Trace/BPT trap: 5".
+        echo "--- smoke: stdout/stderr ---"
+        sed -n '1,60p' "$SMOKE_LOG" 2>/dev/null || true
+        APP_CRASH="$HOME/Library/Application Support/$APP_NAME/crash.log"
+        if [[ -f "$APP_CRASH" ]]; then
+            echo "--- smoke: $APP_CRASH ---"
+            sed -n '1,60p' "$APP_CRASH" || true
+        else
+            echo "--- smoke: crash.log отсутствует ($APP_CRASH) ---"
+        fi
         CRASHLOG="$HOME/Library/Logs/DiagnosticReports"
-        ls -t "$CRASHLOG" 2>/dev/null | head -3 || true
+        NEWEST_IPS="$(ls -t "$CRASHLOG/$APP_NAME"*.ips 2>/dev/null | head -1)"
+        if [[ -n "$NEWEST_IPS" ]]; then
+            echo "--- smoke: crash report $(basename "$NEWEST_IPS") ---"
+            sed -n '1,400p' "$NEWEST_IPS" || true
+            echo "--- smoke: exception / termination ---"
+            grep -E '"(exception|termination|faultingThread|signal|type)"' "$NEWEST_IPS" 2>/dev/null | head -20 || true
+        else
+            echo "--- smoke: crash report отсутствует ($CRASHLOG) ---"
+        fi
+        echo "--- smoke: codesign ---"
+        codesign -dv "$APP/Contents/MacOS/$APP_NAME" 2>&1 | head -12 || true
     fi
     if [[ -n "$SMOKE_PID" ]]; then
         kill "$SMOKE_PID" 2>/dev/null || true
@@ -99,6 +120,7 @@ if [[ -d "$APP" ]]; then
     pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
     sleep 1
 fi
+rm -f "$SMOKE_LOG"
 
 if hdiutil detach "$MNT" >/dev/null 2>&1; then
     ok "hdiutil detach"
