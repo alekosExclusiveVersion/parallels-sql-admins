@@ -27,6 +27,7 @@ Rules:
 - macOS: `pyinstaller "Parallels SQL Admin.spec" --noconfirm`
 - CI builds for Windows + Ubuntu (GitHub Actions)
 - **Always rebuild** after every code change that affects the app (GUI, backend, common). Run `pyinstaller` and verify `CFBundleShortVersionString` in `dist/Parallels SQL Admin.app/Contents/Info.plist` before committing.
+- macOS: иконку окна (`QApplication.setWindowIcon`) берём из `assets/app_icon.png`, не из `.icns`. На macOS 26.7 `QIcon(.icns)` + `setWindowIcon()` падает SIGTRAP'ом в `QImage::toCGImage()` → CoreGraphics. `.icns` остаётся иконкой бандла (`CFBundleIconFile`) — Dock/Finder берут её оттуда.
 
 ## Реестр и эталон серверов
 
