@@ -4,7 +4,8 @@ gui/settings_dialog.py
 Диалог «Настройки» приложения.
 
 Раздел «Конфиденциальность»: выбор способа защиты ключа шифрования
-реквизитов — персональный мастер-пароль или ключ на компьютере.
+реквизитов — персональный мастер-пароль, ключ в файле на компьютере или
+ключ в Windows Credential Manager (только Windows).
 
 Смена режима выполняет перешифрование servers.json (registry.rekey):
 требуется разблокировка текущего хранилища, затем данные шифруются уже
@@ -13,6 +14,8 @@ gui/settings_dialog.py
 """
 
 from __future__ import annotations
+
+import os
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -25,6 +28,7 @@ from PySide6.QtWidgets import (
 from common.key_store import (
     BACKEND_FILE_KEY,
     BACKEND_MASTER_PASSWORD,
+    BACKEND_WINDOWS_CREDENTIAL,
     VaultError,
     WrongMasterPasswordError,
 )
@@ -94,6 +98,25 @@ class SettingsDialog(QDialog):
         l_file.setContentsMargins(22, 0, 0, 0)
         layout.addWidget(l_file)
 
+        self.rb_windows = None
+        if os.name == "nt":
+            layout.addSpacing(6)
+
+            self.rb_windows = QRadioButton(
+                "Ключ в Windows Credential Manager"
+            )
+            layout.addWidget(self.rb_windows)
+            l_windows = QLabel(
+                "Случайный ключ хранится в диспетчере учётных данных Windows "
+                "и привязан к вашей учётной записи. Рядом с servers.json "
+                "файла ключа нет; копия servers.json без вашей учётной "
+                "записи Windows пароли не расшифрует."
+            )
+            l_windows.setWordWrap(True)
+            l_windows.setObjectName("textMuted")
+            l_windows.setContentsMargins(22, 0, 0, 0)
+            layout.addWidget(l_windows)
+
         layout.addSpacing(16)
 
         buttons = QDialogButtonBox(
@@ -110,19 +133,29 @@ class SettingsDialog(QDialog):
             if meta
             else theme_styles.load_security_backend()
         )
-        self.rb_master.setChecked(kind != BACKEND_FILE_KEY)
+        self.rb_master.setChecked(kind == BACKEND_MASTER_PASSWORD)
         self.rb_file.setChecked(kind == BACKEND_FILE_KEY)
+        if self.rb_windows is not None:
+            self.rb_windows.setChecked(
+                kind == BACKEND_WINDOWS_CREDENTIAL
+            )
+        if not (
+            self.rb_master.isChecked()
+            or self.rb_file.isChecked()
+            or (self.rb_windows is not None and self.rb_windows.isChecked())
+        ):
+            self.rb_master.setChecked(True)
 
     # ----------------------------------------------------------
     # Логика смены режима
     # ----------------------------------------------------------
 
     def _selected_kind(self) -> str:
-        return (
-            BACKEND_MASTER_PASSWORD
-            if self.rb_master.isChecked()
-            else BACKEND_FILE_KEY
-        )
+        if self.rb_master.isChecked():
+            return BACKEND_MASTER_PASSWORD
+        if self.rb_windows is not None and self.rb_windows.isChecked():
+            return BACKEND_WINDOWS_CREDENTIAL
+        return BACKEND_FILE_KEY
 
     def _on_accept(self) -> None:
         kind = self._selected_kind()

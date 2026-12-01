@@ -1211,10 +1211,12 @@ def save_mode(mode: str) -> None:
 
 def load_security_backend() -> str:
     """Предпочтительный тип ключа для нового хранилища (раздел
-    «Конфиденциальность» в настройках): master_password | file_key."""
+    «Конфиденциальность» в настройках): master_password | file_key |
+    windows_credential."""
     settings = _settings()
     value = str(settings.value("security/backend", "master_password"))
-    return value if value in ("master_password", "file_key") else "master_password"
+    allowed = ("master_password", "file_key", "windows_credential")
+    return value if value in allowed else "master_password"
 def save_security_backend(kind: str) -> None:
     settings = _settings()
     settings.setValue("security/backend", kind)

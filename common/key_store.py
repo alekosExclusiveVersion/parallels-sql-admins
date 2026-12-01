@@ -1,7 +1,7 @@
 """
 common/key_store.py
 
-Защита ключа шифрования паролей серверов — два режима на выбор пользователя:
+Защита ключа шифрования паролей серверов — три режима на выбор пользователя:
 
 1. master_password — персональный мастер-пароль. Ключ нигде не хранится:
    выводится из пароля через PBKDF2-HMAC-SHA256. В servers.json лежат только
@@ -13,8 +13,12 @@ common/key_store.py
    никогда не пересоздаётся: повреждённый файл — это ошибка, а не новая
    генерация (иначе старые пароли молча превращаются в пустые).
 
+3. windows_credential — случайный Fernet-ключ в Windows Credential Manager
+   (WinVaultKeyring через пакет keyring). Ключ привязан к учётной записи
+   Windows и не лежит рядом с servers.json. Доступен только на Windows.
+
 Ключ живёт в памяти сессии (Vault). В режиме master_password он не пишется
-на диск вовсе; в режиме file_key файл создаётся однократно.
+на диск вовсе; в режимах file_key/windows_credential создаётся однократно.
 """
 
 from __future__ import annotations
@@ -33,6 +37,11 @@ logger = logging.getLogger(__name__)
 
 BACKEND_MASTER_PASSWORD = "master_password"
 BACKEND_FILE_KEY = "file_key"
+BACKEND_WINDOWS_CREDENTIAL = "windows_credential"
+
+# Имена записи в Windows Credential Manager (WinVaultKeyring).
+CREDENTIAL_SERVICE = "Parallels SQL Admin"
+CREDENTIAL_USERNAME = "vault-key"
 
 KDF_VERSION = 1
 SALT_BYTES = 16
@@ -113,6 +122,75 @@ def load_or_create_file_key(key_file: Path) -> bytes:
     return key
 
 
+def _credential_backend():
+    """Возвращает keyring с гарантированно зарегистрированным Windows-бэкендом.
+
+    В frozen-сборке PyInstaller entry points keyring могут не подхватиться,
+    поэтому backend импортируется явно. На не-Windows платформах режим
+    недоступен.
+    """
+    if os.name != "nt":
+        raise VaultError(
+            "Windows Credential Manager доступен только на Windows"
+        )
+    try:
+        import keyring
+    except ImportError as exc:  # pragma: no cover - зависит от окружения
+        raise VaultError(
+            "Для режима Windows Credential Manager установите пакет keyring"
+        ) from exc
+    try:
+        from keyring.backends import Windows  # noqa: F401
+    except Exception:  # pragma: no cover - старые версии keyring
+        pass
+    return keyring
+
+
+def load_or_create_windows_key(
+    service: str = CREDENTIAL_SERVICE,
+    username: str = CREDENTIAL_USERNAME,
+) -> bytes:
+    """Возвращает ключ из Windows Credential Manager, создавая его при первом запуске.
+
+    Существующий ключ НИКОГДА не пересоздаётся: повреждённая запись — это
+    ошибка, а не повод сгенерировать новый ключ (иначе старые пароли молча
+    станут пустыми). Запись привязана к текущей учётной записи Windows.
+    """
+    keyring = _credential_backend()
+    try:
+        stored = keyring.get_password(service, username)
+    except Exception as exc:
+        raise VaultError(
+            f"Не удалось прочитать ключ из Windows Credential Manager "
+            f"({service}/{username}): {exc}"
+        ) from exc
+
+    if stored is not None:
+        try:
+            key = stored.encode("ascii")
+            Fernet(key)
+        except (ValueError, TypeError, UnicodeError):
+            raise VaultError(
+                f"Ключ в Windows Credential Manager повреждён "
+                f"({service}/{username}). Восстановите его из резервной "
+                "копии, иначе пароли не расшифровать."
+            ) from None
+        return key
+
+    key = Fernet.generate_key()
+    try:
+        keyring.set_password(service, username, key.decode("ascii"))
+    except Exception as exc:
+        raise VaultError(
+            f"Не удалось сохранить ключ в Windows Credential Manager "
+            f"({service}/{username}): {exc}"
+        ) from exc
+    logger.info(
+        "Создан ключ в Windows Credential Manager: %s/%s", service, username
+    )
+    return key
+
+
 class Vault:
     """Состояние ключа сессии. После lock() ключ стирается из памяти."""
 
@@ -152,6 +230,17 @@ class Vault:
         self._meta = {
             "version": KDF_VERSION,
             "kind": BACKEND_FILE_KEY,
+        }
+
+    def unlock_windows(
+        self,
+        service: str = CREDENTIAL_SERVICE,
+        username: str = CREDENTIAL_USERNAME,
+    ) -> None:
+        self._key = load_or_create_windows_key(service, username)
+        self._meta = {
+            "version": KDF_VERSION,
+            "kind": BACKEND_WINDOWS_CREDENTIAL,
         }
 
     def setup_master(self, password: str, iterations: int) -> None:

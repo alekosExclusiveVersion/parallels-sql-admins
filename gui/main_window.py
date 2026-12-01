@@ -43,7 +43,6 @@ from common.logger import logger
 from common.version import APP_VERSION
 from common.mysql_client import mysql
 from common.key_store import (
-    BACKEND_FILE_KEY,
     BACKEND_MASTER_PASSWORD,
     VaultError,
     WrongMasterPasswordError,
@@ -448,7 +447,7 @@ class MainWindow(QWidget):
                     return False
                 registry.setup_vault(kind, dialog.password())
             else:
-                registry.setup_vault(BACKEND_FILE_KEY)
+                registry.setup_vault(kind)
             return True
         except VaultError as ex:
             CopyableMessageBox.warning(self, "Защита реквизитов", str(ex))

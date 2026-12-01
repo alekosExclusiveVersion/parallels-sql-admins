@@ -9,14 +9,19 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from common.key_store import (
     BACKEND_FILE_KEY,
     BACKEND_MASTER_PASSWORD,
+    BACKEND_WINDOWS_CREDENTIAL,
+    CREDENTIAL_SERVICE,
+    CREDENTIAL_USERNAME,
     VaultError,
     create_master_meta,
     derive_key,
     load_or_create_file_key,
+    load_or_create_windows_key,
     vault,
     verify_master_password,
 )
@@ -116,6 +121,67 @@ class TestFileKey(unittest.TestCase):
         self.assertEqual(vault.kind, BACKEND_FILE_KEY)
         token = vault.encrypt("pw")
         self.assertEqual(vault.decrypt(token), "pw")
+
+
+class _FakeKeyring:
+    """Минимальная замена keyring для тестов Credential Manager."""
+
+    def __init__(self) -> None:
+        self.store: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str):
+        return self.store.get((service, username))
+
+    def set_password(self, service: str, username: str, value: str) -> None:
+        self.store[(service, username)] = value
+
+
+class TestWindowsCredentialKey(unittest.TestCase):
+
+    def setUp(self):
+        vault.lock()
+        self.fake = _FakeKeyring()
+        self._patcher = mock.patch(
+            "common.key_store._credential_backend",
+            return_value=self.fake,
+        )
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        vault.lock()
+
+    def test_creates_key_and_reuses_it(self):
+        key1 = load_or_create_windows_key()
+        key2 = load_or_create_windows_key()
+        self.assertEqual(key1, key2)
+        self.assertEqual(len(key1), 44)
+        self.assertEqual(
+            self.fake.store[(CREDENTIAL_SERVICE, CREDENTIAL_USERNAME)],
+            key1.decode("ascii"),
+        )
+
+    def test_corrupt_credential_raises_and_not_overwritten(self):
+        self.fake.store[(CREDENTIAL_SERVICE, CREDENTIAL_USERNAME)] = "garbage"
+        with self.assertRaises(VaultError):
+            load_or_create_windows_key()
+        self.assertEqual(
+            self.fake.store[(CREDENTIAL_SERVICE, CREDENTIAL_USERNAME)],
+            "garbage",
+        )
+
+    def test_unlock_windows_sets_vault(self):
+        vault.unlock_windows()
+        self.assertTrue(vault.unlocked)
+        self.assertEqual(vault.kind, BACKEND_WINDOWS_CREDENTIAL)
+        token = vault.encrypt("pw")
+        self.assertEqual(vault.decrypt(token), "pw")
+
+    def test_unlock_windows_meta_kind(self):
+        vault.unlock_windows()
+        self.assertEqual(
+            vault.meta["kind"], BACKEND_WINDOWS_CREDENTIAL
+        )
 
 
 if __name__ == "__main__":

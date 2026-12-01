@@ -5,11 +5,13 @@ common/server_registry.py
 
 Каждый сервер хранится как ServerSpec (host, port, engine, user, password)
 в JSON-файле servers.json. Пароли шифруются Fernet (cryptography). Ключ
-защищается одним из двух режимов (см. common/key_store.py):
+защищается одним из трёх режимов (см. common/key_store.py):
 
 - master_password — персональный мастер-пароль: ключ выводится из пароля
   (PBKDF2), нигде не хранится, в файле только соль+верификатор;
-- file_key — случайный ключ в файле servers.key рядом с servers.json.
+- file_key — случайный ключ в файле servers.key рядом с servers.json;
+- windows_credential — случайный ключ в Windows Credential Manager
+  (keyring, только Windows).
 
 Формат файла: {"meta": {...}, "servers": [...]}. Мета нужна, чтобы файл был
 самодостаточным: перенос на другую машину не требует внешних настроек.
@@ -44,6 +46,7 @@ from common.config import config
 from common.key_store import (
     BACKEND_FILE_KEY,
     BACKEND_MASTER_PASSWORD,
+    BACKEND_WINDOWS_CREDENTIAL,
     VaultError,
     VaultLockedError,
     vault,
@@ -155,7 +158,7 @@ class ServerRegistry:
         meta = self.read_meta()
         if not meta:
             return False
-        if meta.get("kind") == BACKEND_FILE_KEY:
+        if meta.get("kind") in (BACKEND_FILE_KEY, BACKEND_WINDOWS_CREDENTIAL):
             return False
         return not self.vault.unlocked
 
@@ -171,8 +174,11 @@ class ServerRegistry:
         meta = self.read_meta()
         if not meta or self.vault.unlocked:
             return
-        if meta.get("kind") == BACKEND_FILE_KEY:
+        kind = meta.get("kind")
+        if kind == BACKEND_FILE_KEY:
             self.vault.unlock_file(self.key_file)
+        elif kind == BACKEND_WINDOWS_CREDENTIAL:
+            self.vault.unlock_windows()
 
     def setup_vault(self, kind: str, password: str | None = None) -> None:
         """Создаёт vault для нового/первого запуска (без записи файла)."""
@@ -182,6 +188,8 @@ class ServerRegistry:
             self.vault.setup_master(password, config.security.kdf_iterations)
         elif kind == BACKEND_FILE_KEY:
             self.vault.setup_file(self.key_file)
+        elif kind == BACKEND_WINDOWS_CREDENTIAL:
+            self.vault.unlock_windows()
         else:
             raise VaultError(f"Неизвестный тип ключа: {kind}")
 
@@ -243,7 +251,11 @@ class ServerRegistry:
             else:
                 self.ensure_key()
                 kind = raw["meta"].get("kind")
-                if kind not in (BACKEND_MASTER_PASSWORD, BACKEND_FILE_KEY):
+                if kind not in (
+                    BACKEND_MASTER_PASSWORD,
+                    BACKEND_FILE_KEY,
+                    BACKEND_WINDOWS_CREDENTIAL,
+                ):
                     raise VaultError(f"Неизвестный тип ключа: {kind}")
                 if not self.vault.unlocked:
                     raise VaultLockedError(
