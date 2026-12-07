@@ -24,6 +24,12 @@
     "name": ""
   },
   {
+    "host": "choise-spb.tradesoft.ru",
+    "engine": "mysql",
+    "port": 3306,
+    "name": "choise-spb"
+  },
+  {
     "host": "eurotradeplus.tradesoft.ru",
     "engine": "mysql",
     "port": 3306,
