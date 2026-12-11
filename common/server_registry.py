@@ -58,10 +58,29 @@ ENGINE_MSSQL = "mssql"
 ENGINE_PGSQL = "pgsql"
 ENGINE_SQLITE = "sqlite"
 
+DEFAULT_SSH_PORT = 22
+
 _SYSTEM_DBS = frozenset(
     ("information_schema", "performance_schema", "mysql", "sys",
      "master", "tempdb", "model", "msdb"),
 )
+
+
+@dataclass(frozen=True)
+class SSHConfig:
+    """Параметры SSH-туннеля до сервера БД (только MySQL)."""
+
+    host: str
+    port: int = DEFAULT_SSH_PORT
+    user: str = ""
+    password: str = ""
+
+    def __post_init__(self):
+        if not self.port:
+            object.__setattr__(self, "port", DEFAULT_SSH_PORT)
+
+    def endpoint(self) -> str:
+        return f"{self.user}@{self.host}:{self.port}"
 
 
 @dataclass
@@ -74,9 +93,26 @@ class ServerSpec:
     name: str = ""
     ref: bool = False  # хост пришёл из эталона servers.reference.json
 
+    # SSH-туннель (хранится вместе с сервером, пароль шифруется vault'ом).
+    ssh_host: str = ""
+    ssh_port: int = 0
+    ssh_user: str = ""
+    ssh_password: str = ""
+
     def __post_init__(self):
         if not self.port:
             self.port = default_port(self.engine)
+
+    def ssh_config(self) -> SSHConfig | None:
+        """SSH-параметры или None, если туннель выключен/не MySQL."""
+        if self.engine != ENGINE_MYSQL or not (self.ssh_host or "").strip():
+            return None
+        return SSHConfig(
+            host=self.ssh_host.strip(),
+            port=self.ssh_port or DEFAULT_SSH_PORT,
+            user=self.ssh_user,
+            password=self.ssh_password,
+        )
 
     def display_name(self) -> str:
         if self.name and self.name != self.host:
@@ -276,6 +312,16 @@ class ServerRegistry:
                         if can_decrypt and raw_password
                         else ""
                     )
+                    raw_ssh_password = str(entry.get("ssh_password", ""))
+                    ssh_password = (
+                        self.decrypt(raw_ssh_password)
+                        if can_decrypt and raw_ssh_password
+                        else ""
+                    )
+                    try:
+                        ssh_port = int(entry.get("ssh_port") or 0)
+                    except (TypeError, ValueError):
+                        ssh_port = 0
                     spec = ServerSpec(
                         host=str(entry.get("host", "")).strip(),
                         port=int(entry.get("port") or 0),
@@ -284,6 +330,10 @@ class ServerRegistry:
                         password=password,
                         name=str(entry.get("name", "")),
                         ref=bool(entry.get("ref")),
+                        ssh_host=str(entry.get("ssh_host") or ""),
+                        ssh_port=ssh_port,
+                        ssh_user=str(entry.get("ssh_user") or ""),
+                        ssh_password=ssh_password,
                     )
                 except (TypeError, ValueError):
                     continue
@@ -456,11 +506,11 @@ class ServerRegistry:
                 continue
 
             if spec.ref:
-                # Хост исчез из эталона. Запись с реквизитами — это данные
-                # пользователя (пароль вводился вручную), её молча удалять
-                # нельзя: оставляем и пишем предупреждение. Удаляем только
-                # пустые записи, пришедшие из эталона.
-                if spec.user or spec.password:
+                # Хост исчез из эталона. Запись с реквизитами (SQL или
+                # SSH) — это данные пользователя, её молча удалять нельзя:
+                # оставляем и пишем предупреждение. Удаляем только пустые
+                # записи, пришедшие из эталона.
+                if spec.user or spec.password or spec.ssh_host:
                     logger.warning(
                         f"Сервер {spec.host}:{spec.port} отсутствует в эталоне, "
                         "но содержит реквизиты — оставлен в реестре"
@@ -617,6 +667,10 @@ class ServerRegistry:
                         "password": self.vault.encrypt(s.password),
                         "name": s.name,
                         "ref": s.ref,
+                        "ssh_host": s.ssh_host,
+                        "ssh_port": s.ssh_port,
+                        "ssh_user": s.ssh_user,
+                        "ssh_password": self.vault.encrypt(s.ssh_password),
                     }
                     for s in self._specs
                 ],
@@ -696,6 +750,13 @@ class ServerRegistry:
             port = spec.port or config.mysql.port
 
         return user, password, spec.host, port
+
+    def ssh_config_for(self, host_key: str) -> SSHConfig | None:
+        """SSH-параметры сервера или None, если туннель не настроен."""
+        spec = self.find(host_key)
+        if spec is None:
+            return None
+        return spec.ssh_config()
 
     def engine_is_mssql(self, host_key: str) -> bool:
         return self.engine(host_key) == ENGINE_MSSQL

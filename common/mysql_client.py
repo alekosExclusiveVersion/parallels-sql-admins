@@ -35,8 +35,9 @@ from pymysql.err import OperationalError
 from common.config import config
 from common.conn_pool import ConnectionPool
 from common.logger import logger
-from common.server_registry import registry
+from common.server_registry import SSHConfig, registry
 from common.sql_builder import sql_builder
+from common.ssh_tunnel import open_tunnel, ssh_tunnels
 
 # Коды ошибок, означающих разрыв/невалидность соединения —
 # после них запрос безопасно повторить на свежем соединении.
@@ -100,11 +101,25 @@ class MySQLClient:
 
         user, password, real_host, port = registry.credentials_for(host)
 
+        spec = registry.find(host)
+        ssh = spec.ssh_config() if spec is not None else None
+        tunnel_key = spec.host_key() if spec is not None else host
+
         for attempt in range(1, self.cfg.retry + 1):
             try:
+                connect_host, connect_port = real_host, port
+                if ssh is not None:
+                    connect_host, connect_port = ssh_tunnels.endpoint_for(
+                        tunnel_key,
+                        ssh,
+                        real_host,
+                        port,
+                        timeout=self.cfg.connect_timeout,
+                    )
+
                 conn = pymysql.connect(
-                    host=real_host,
-                    port=port,
+                    host=connect_host,
+                    port=connect_port,
                     user=user,
                     password=password,
                     database=database,
@@ -134,6 +149,12 @@ class MySQLClient:
             )
 
         conn._psql_db = database
+        # При SSH-туннеле pymysql видит 127.0.0.1; для логов/хуков
+        # сохраняем реальный адрес сервера.
+        try:
+            conn.host = real_host
+        except Exception:
+            pass
 
         return conn
 
@@ -166,12 +187,19 @@ class MySQLClient:
             self._pool.release(host, database, conn)
 
     def close_all(self) -> None:
-        """Закрывает все соединения пула (для CLI и завершения)."""
+        """Закрывает все соединения пула и SSH-туннели (завершение)."""
         self._pool.close_all()
+        ssh_tunnels.close_all()
 
     def close_host(self, host: str) -> int:
-        """Сбрасывает соединения всех баз хоста (смена реквизитов)."""
-        return self._pool.close_host(host)
+        """Сбрасывает соединения всех баз хоста (смена реквизитов).
+
+        Вместе с соединениями закрывается и SSH-туннель хоста: после
+        смены реквизитов он должен быть пересоздан с новыми параметрами.
+        """
+        affected = self._pool.close_host(host)
+        ssh_tunnels.close_host(host)
+        return affected
 
     @contextmanager
     def connect(self, host: str, database: str | None = None):
@@ -795,26 +823,67 @@ class MySQLClient:
         except Exception:
             return None
 
+    def _connect_direct(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+    ):
+        return pymysql.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            connect_timeout=self.cfg.connect_timeout,
+            cursorclass=DictCursor,
+            autocommit=True,
+            charset="utf8mb4",
+        )
+
+    @contextmanager
+    def _direct_connection(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        ssh: SSHConfig | None = None,
+    ):
+        """Прямое соединение (для проверки) с опциональным SSH-туннелем."""
+        if ssh is None:
+            conn = self._connect_direct(host, port, user, password)
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        with open_tunnel(
+            ssh, host, port, timeout=self.cfg.connect_timeout
+        ) as (local_host, local_port):
+            conn = self._connect_direct(
+                local_host, local_port, user, password
+            )
+            try:
+                yield conn
+            finally:
+                conn.close()
+
     def test_connection(
         self,
         host: str,
         port: int,
         user: str,
         password: str,
+        ssh: SSHConfig | None = None,
     ) -> tuple[bool, str]:
         """Проверка подключения с явными реквизитами (для диалога сервера)."""
         try:
-            conn = pymysql.connect(
-                host=host,
-                port=port,
-                user=user,
-                password=password,
-                connect_timeout=self.cfg.connect_timeout,
-                cursorclass=DictCursor,
-                autocommit=True,
-                charset="utf8mb4",
-            )
-            conn.close()
+            with self._direct_connection(
+                host, port, user, password, ssh
+            ):
+                pass
         except Exception as ex:
             return False, str(ex)
 
@@ -826,23 +895,16 @@ class MySQLClient:
         port: int,
         user: str,
         password: str,
+        ssh: SSHConfig | None = None,
     ) -> str:
         """Версия сервера MySQL (SELECT VERSION())."""
         try:
-            conn = pymysql.connect(
-                host=host,
-                port=port,
-                user=user,
-                password=password,
-                connect_timeout=self.cfg.connect_timeout,
-                cursorclass=DictCursor,
-                autocommit=True,
-                charset="utf8mb4",
-            )
-            with conn.cursor() as cur:
-                cur.execute("SELECT VERSION() AS v")
-                row = cur.fetchone()
-            conn.close()
+            with self._direct_connection(
+                host, port, user, password, ssh
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT VERSION() AS v")
+                    row = cur.fetchone()
             return row["v"] if row else ""
         except Exception:
             return ""

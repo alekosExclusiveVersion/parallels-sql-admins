@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -28,10 +29,12 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QObject, Signal
 
 from common.server_registry import (
+    DEFAULT_SSH_PORT,
     ENGINE_MSSQL,
     ENGINE_MYSQL,
     ENGINE_PGSQL,
     ENGINE_SQLITE,
+    SSHConfig,
     ServerSpec,
     default_port,
 )
@@ -59,11 +62,17 @@ class _TestWorker(QObject):
             client = sqlite
         else:
             client = mysql
+
+        extra = {}
+        if self._engine == ENGINE_MYSQL and self._ssh is not None:
+            extra["ssh"] = self._ssh
+
         ok, message = client.test_connection(
             self._host,
             self._port,
             self._user,
             self._password,
+            **extra,
         )
         version = ""
         if ok:
@@ -72,15 +81,17 @@ class _TestWorker(QObject):
                 self._port,
                 self._user,
                 self._password,
+                **extra,
             )
         self.finished.emit(ok, message, version)
 
-    def set_request(self, host, port, engine, user, password):
+    def set_request(self, host, port, engine, user, password, ssh=None):
         self._host = host
         self._port = port
         self._engine = engine
         self._user = user
         self._password = password
+        self._ssh = ssh
 
 
 class ServerDialog(QDialog):
@@ -182,6 +193,45 @@ class ServerDialog(QDialog):
 
         layout.addLayout(form)
 
+        # ----------------------------------------------------------
+        # SSH-туннель (только MySQL)
+        # ----------------------------------------------------------
+
+        self.grp_ssh = QGroupBox("SSH-туннель")
+        ssh_form = QFormLayout(self.grp_ssh)
+
+        self.chk_ssh = QCheckBox("Подключаться через SSH")
+        ssh_form.addRow(self.chk_ssh)
+
+        ssh_hint = QLabel(
+            "Хост и порт сервера БД указываются так, как их видит "
+            "SSH-сервер (например, 127.0.0.1:3306)."
+        )
+        ssh_hint.setWordWrap(True)
+        ssh_form.addRow(ssh_hint)
+
+        self.ed_ssh_host = QLineEdit()
+        self.ed_ssh_host.setPlaceholderText("ssh.example.com")
+        ssh_form.addRow("SSH-хост:", self.ed_ssh_host)
+
+        self.sp_ssh_port = QSpinBox()
+        self.sp_ssh_port.setRange(1, 65535)
+        self.sp_ssh_port.setValue(DEFAULT_SSH_PORT)
+        ssh_form.addRow("SSH-порт:", self.sp_ssh_port)
+
+        self.ed_ssh_user = QLineEdit()
+        ssh_form.addRow("SSH-логин:", self.ed_ssh_user)
+
+        self.ed_ssh_password = QLineEdit()
+        self.ed_ssh_password.setEchoMode(QLineEdit.Password)
+        self.chk_show_ssh_password = QCheckBox("Показать")
+        ssh_password_row = QHBoxLayout()
+        ssh_password_row.addWidget(self.ed_ssh_password, 1)
+        ssh_password_row.addWidget(self.chk_show_ssh_password)
+        ssh_form.addRow("SSH-пароль:", ssh_password_row)
+
+        layout.addWidget(self.grp_ssh)
+
         buttons = QHBoxLayout()
 
         self.btn_test = QPushButton("Проверить соединение")
@@ -203,6 +253,8 @@ class ServerDialog(QDialog):
 
         self.cb_engine.currentIndexChanged.connect(self._engine_changed)
         self.chk_show_password.toggled.connect(self._toggle_password)
+        self.chk_ssh.toggled.connect(self._ssh_toggled)
+        self.chk_show_ssh_password.toggled.connect(self._toggle_ssh_password)
         self.btn_test.clicked.connect(self._test)
         self.btn_save.clicked.connect(self._accept)
         self.btn_cancel.clicked.connect(self.reject)
@@ -210,6 +262,7 @@ class ServerDialog(QDialog):
         self.ed_password.returnPressed.connect(self._accept)
 
         self._engine_changed()
+        self._ssh_toggled(self.chk_ssh.isChecked())
 
     def _load_spec(self, spec: ServerSpec) -> None:
         self.ed_name.setText(spec.name)
@@ -221,6 +274,13 @@ class ServerDialog(QDialog):
         self.ed_user.setText(spec.user)
         self.ed_password.setText(spec.password)
 
+        self.chk_ssh.setChecked(bool(spec.ssh_host))
+        self.ed_ssh_host.setText(spec.ssh_host)
+        self.sp_ssh_port.setValue(spec.ssh_port or DEFAULT_SSH_PORT)
+        self.ed_ssh_user.setText(spec.ssh_user)
+        self.ed_ssh_password.setText(spec.ssh_password)
+        self._ssh_toggled(self.chk_ssh.isChecked())
+
     def _engine_changed(self) -> None:
         engine = self.cb_engine.currentData()
         self.sp_port.setValue(default_port(engine))
@@ -229,13 +289,29 @@ class ServerDialog(QDialog):
         self.ed_user.setVisible(not is_sqlite)
         self.ed_password.setVisible(not is_sqlite)
         self.chk_show_password.setVisible(not is_sqlite)
+        self.grp_ssh.setVisible(engine == ENGINE_MYSQL)
         if is_sqlite:
             self.ed_host.setPlaceholderText("/path/to/database.db")
         else:
             self.ed_host.setPlaceholderText("")
 
+    def _ssh_toggled(self, checked: bool) -> None:
+        for widget in (
+            self.ed_ssh_host,
+            self.sp_ssh_port,
+            self.ed_ssh_user,
+            self.ed_ssh_password,
+            self.chk_show_ssh_password,
+        ):
+            widget.setEnabled(checked)
+
     def _toggle_password(self, checked: bool) -> None:
         self.ed_password.setEchoMode(
+            QLineEdit.Normal if checked else QLineEdit.Password
+        )
+
+    def _toggle_ssh_password(self, checked: bool) -> None:
+        self.ed_ssh_password.setEchoMode(
             QLineEdit.Normal if checked else QLineEdit.Password
         )
 
@@ -243,11 +319,46 @@ class ServerDialog(QDialog):
     # Test connection
     # ----------------------------------------------------------
 
+    def _ssh_request(self) -> SSHConfig | None:
+        """SSH-параметры из формы или None, если туннель выключен.
+
+        Поднимает ValueError с понятным текстом при неполных данных.
+        """
+        if (
+            self.cb_engine.currentData() != ENGINE_MYSQL
+            or not self.chk_ssh.isChecked()
+        ):
+            return None
+
+        host = self.ed_ssh_host.text().strip()
+        user = self.ed_ssh_user.text().strip()
+        password = self.ed_ssh_password.text()
+
+        if not host:
+            raise ValueError("Укажите SSH-хост.")
+        if not user:
+            raise ValueError("Укажите SSH-логин.")
+        if not password:
+            raise ValueError("Укажите SSH-пароль.")
+
+        return SSHConfig(
+            host=host,
+            port=self.sp_ssh_port.value(),
+            user=user,
+            password=password,
+        )
+
     def _test(self) -> None:
         host = self.ed_host.text().strip()
 
         if not host:
             self._show_error("Укажите хост сервера.")
+            return
+
+        try:
+            ssh = self._ssh_request()
+        except ValueError as ex:
+            self._show_error(str(ex))
             return
 
         if self._test_host is not None and self._test_host.thread.isRunning():
@@ -265,6 +376,7 @@ class ServerDialog(QDialog):
             self.cb_engine.currentData(),
             self.ed_user.text(),
             self.ed_password.text(),
+            ssh,
         )
         host.worker.finished.connect(self._on_test_finished)
         host.thread.start()
@@ -295,6 +407,19 @@ class ServerDialog(QDialog):
     # ----------------------------------------------------------
 
     def spec(self) -> ServerSpec:
+        ssh_host = ""
+        ssh_port = 0
+        ssh_user = ""
+        ssh_password = ""
+        if (
+            self.cb_engine.currentData() == ENGINE_MYSQL
+            and self.chk_ssh.isChecked()
+        ):
+            ssh_host = self.ed_ssh_host.text().strip()
+            ssh_port = self.sp_ssh_port.value()
+            ssh_user = self.ed_ssh_user.text().strip()
+            ssh_password = self.ed_ssh_password.text()
+
         return ServerSpec(
             name=self.ed_name.text().strip(),
             host=self.ed_host.text().strip(),
@@ -302,6 +427,10 @@ class ServerDialog(QDialog):
             port=self.sp_port.value(),
             user=self.ed_user.text(),
             password=self.ed_password.text(),
+            ssh_host=ssh_host,
+            ssh_port=ssh_port,
+            ssh_user=ssh_user,
+            ssh_password=ssh_password,
         )
 
     def _accept(self) -> None:
@@ -311,6 +440,12 @@ class ServerDialog(QDialog):
 
         if not self.ed_user.text().strip():
             self._show_error("Укажите пользователя для сервера.")
+            return
+
+        try:
+            self._ssh_request()
+        except ValueError as ex:
+            self._show_error(str(ex))
             return
 
         self.accept()

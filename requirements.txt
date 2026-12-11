@@ -4,6 +4,7 @@ cryptography==50.0.0
 keyring==25.7.0
 markdown-it-py==4.2.0
 mdurl==0.1.2
+paramiko==5.1.0
 Pygments==2.20.0
 PyMySQL==1.2.0
 psycopg[binary]==3.2.13

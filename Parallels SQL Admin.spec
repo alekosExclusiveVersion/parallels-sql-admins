@@ -30,7 +30,10 @@ tmp_ret = collect_all('PySide6')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 hiddenimports += collect_submodules('encodings')
 
-for pkg in ('pymssql', 'cryptography', 'psycopg', 'keyring'):
+for pkg in (
+    'pymssql', 'cryptography', 'psycopg', 'keyring',
+    'paramiko', 'bcrypt', 'nacl',
+):
     tmp_ret = collect_all(pkg)
     datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
